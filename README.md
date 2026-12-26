@@ -20,6 +20,20 @@
 
 无标签时保留写工具、规划只读上限、连续报错和定期复审兜底。默认第 5 次只读续接进入执行，连续 2 次报错或执行满 6 轮后回到复审。新用户消息重新规划。含音频的请求固定使用 Astra。压缩请求也使用 Astra，不推进任务步数。路由清理不兼容的推理项与关联响应 ID，相关 400 只清洗重试一次。路由识别上游完成事件后保存阶段。状态仅驻留内存，重启后重新建立。缺少会话标识的请求仍会识别当前输入的交接标记，但不会跨请求累计轮数。
 
+## 与现有编排 Skill 的差距
+
+本项目适合在 Codex 的同一个线程里推进串行工程任务。安装 Skill 可以使用规划、交接和验收流程。启用本地路由并选中 **Orchestrator (编排器)** 后，路由才会按阶段自动切换模型。下表比较公开文档中的工作方式，未对成本、速度或代码质量做横评。
+
+| 对照项目 | 它擅长什么 | 本项目的做法和差距 |
+| --- | --- | --- |
+| Superpowers 的 [Subagent-Driven Development](https://github.com/obra/superpowers/blob/522986dabe61efd8bee711a6ffe30df679cf6195/skills/subagent-driven-development/SKILL.md) 与 [Executing Plans](https://github.com/obra/superpowers/blob/522986dabe61efd8bee711a6ffe30df679cf6195/skills/executing-plans/SKILL.md) | 前者给每个任务分配独立上下文，逐项检查规格与代码质量，再做整体验收。后者支持同会话执行，用台账、逐任务测试和最终审查留证。 | 本地模式默认让规划、执行和复审沿用同一线程，按交接标记、失败阈值或轮次检查点切换模型。Skill 要求提供验证证据，可按需派独立验收者。目前没有默认的逐任务双重审查、台账或测试先行门槛。 |
+| [Planning with Files](https://github.com/OthmanAdi/planning-with-files/blob/82adfce16fc17cafae3b4c1d6999208fe8645a7c/skills/planning-with-files/SKILL.md) | 将计划、发现和进度分别写入 Markdown，方便跨会话恢复和交接。在支持的环境里可用钩子注入相关上下文。 | 本项目利用客户端随请求发送的历史，路由在内存里保存阶段与轮数，日志记录路由决策。服务重启会清空这些状态，路由也无法恢复被客户端裁剪的历史。目前没有独立于会话的任务台账和恢复流程。 |
+| GSD 的[阶段执行](https://github.com/gsd-build/get-shit-done/blob/bdcaab2c752d9a33a1a1ca9acf3a3c81fb991815/get-shit-done/workflows/execute-phase.md)与[模型配置](https://github.com/gsd-build/get-shit-done/blob/bdcaab2c752d9a33a1a1ca9acf3a3c81fb991815/get-shit-done/references/model-profiles.md) | 按任务依赖把计划分成多批，交给子智能体执行并汇总结果。也支持按角色分配模型。 | 本项目的着力点是同一 Codex 线程内的请求级模型切换。并行时由规划者划分互不重叠的写入范围，再按需派发。当前没有自动构建依赖图、按批调度或自动隔离工作区。 |
+
+**怎么选。** 希望在 macOS 上保留 Codex 当前线程，让较强模型负责规划和复审、较快模型负责串行执行，适合启用本地路由。需要逐项独立审查、跨会话恢复或跨模块批量调度时，可以优先参考上表对应的工作流。
+
+**运行边界。** 本地自动切换依赖当前 Codex 客户端、模型目录和上游接口。阶段指令、写入识别和错误检测用于决定后续请求的模型，实际文件权限和审批仍由 Codex 的沙箱与审批设置控制。
+
 ## 安装与启用
 
 需要 macOS、Bash 3.2 及以上和 Python 3.11 及以上。先确认本机模型清单包含上述模型。路由只监听 `127.0.0.1:18787`，沿用客户端发送的认证头。日志只写决策元数据，超过 5 MiB 滚动到 `.1`。保留仓库位置，LaunchAgent 从这里运行路由脚本。
