@@ -1,0 +1,7 @@
+# Merge this [agents] block into ~/.codex/config.toml (user-wide)
+# or <your-repo>/.codex/config.toml (project-scoped).
+[agents]
+# Maximum number of concurrent subagent threads spawned by a parent session.
+max_threads = 6
+# Caps recursive subagent nesting (Planner -> Worker) to prevent runaway loops.
+max_depth = 2
