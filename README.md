@@ -20,7 +20,7 @@
 | **本地 Web 控制台（推荐）** | 浏览器打开 `http://127.0.0.1:18787/`（或运行 `./scripts/orchestrator-ctl.sh ui`） | 下拉框自由任选任意可用思考/执行模型与推理强度，查看实时缓存命中率仪表盘，支持单会话独立覆写，保存即时生效 |
 | **命令行热切换** | `./scripts/orchestrator-ctl.sh models`<br>`./scripts/orchestrator-ctl.sh set --planner gpt-6.2-sol --planner-effort xhigh --executor gpt-6-luna --executor-effort low` | 无需重启 Codex 或后台服务，立即持久化并生效 |
 | **对话内直接让 AI 切换** | 直接说“把执行模型换成 Luna / 把思考和执行都换成 Sol 分高低强度” | Codex 自动调用 `configure_orchestrator` / `get_orchestrator_status` 完成切换 |
-| **Codex 下拉框预设** | 主列表保持精简，仅保留 `Orchestrator (编排器)` 与真实模型；在原生 **Experiments** 二级菜单内提供干净的思考模型选项（如 `编排器 · 6.3-Astra`、`编排器 · 6.2-Sol`），后台默认由 `gpt-6.1-terra (medium)` 执行 | 可在 Web 控制台调整默认执行模型、勾选思考候选，或按需开启换执行/组合矩阵选项 |
+| **Codex 下拉框预设** | 主列表顶部直接平铺 `Orchestrator (编排器)`、`编排器 · 6.3-Astra`、`编排器 · 6.2-Sol`（不再使用 Experiments 菜单），后台默认由 `gpt-6.1-terra (medium)` 执行 | 可在 Web 控制台增减思考候选模型、调整默认执行模型，或切回 `Experiments` 折叠菜单 |
 
 ## 两种协作方式
 

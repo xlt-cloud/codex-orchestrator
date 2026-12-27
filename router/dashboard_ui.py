@@ -440,8 +440,8 @@ _DASHBOARD_HTML = r"""<!doctype html>
           <h3>在 Codex 选择页中的位置</h3>
           <label for="pickerGroupMode">菜单呈现方式</label>
           <select id="pickerGroupMode">
-            <option value="experiments">折叠进 Codex 原生 Experiments 二级菜单（推荐，主列表清爽）</option>
-            <option value="main">直接平铺在 Codex 主模型选择列表</option>
+            <option value="main">直接平铺在 Codex 主模型选择列表（推荐，一键直选）</option>
+            <option value="experiments">折叠进 Codex 原生 Experiments 二级菜单（保持主列表最短）</option>
           </select>
           <div id="pickerPreviewBanner" class="banner dual" style="margin-bottom: 0;">正在计算切换选项数量…</div>
         </div>

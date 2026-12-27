@@ -19,17 +19,14 @@
   "error_escalation_threshold": 2,
   "picker_menu": {
     "enabled": true,
-    "group_mode": "experiments",
+    "group_mode": "main",
     "include_planner_switches": true,
     "include_executor_switches": false,
     "include_pair_matrix": false,
     "persist_single_side_selection": true,
     "planner_candidates": [
       "gpt-6.3-astra",
-      "gpt-6.2-astra",
-      "gpt-6.2-sol",
-      "gpt-6.1-terra",
-      "gpt-6-luna"
+      "gpt-6.2-sol"
     ],
     "executor_candidates": [
       "gpt-6.1-terra",
