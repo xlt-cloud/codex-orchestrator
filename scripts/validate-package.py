@@ -18,7 +18,7 @@ CODEX_DIR = ROOT / "codex-config"
 ROUTER_DIR = ROOT / "router"
 SCRIPTS_DIR = ROOT / "scripts"
 
-VALID_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+VALID_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 VALID_SANDBOXES = {"read-only", "workspace-write", "danger-full-access"}
 
 
@@ -72,6 +72,8 @@ def check_required_files(errors: list[str]) -> None:
         CODEX_DIR / "AGENTS.orchestrator.snippet.md",
         ROUTER_DIR / "router_config.json",
         ROUTER_DIR / "orchestrator_router.py",
+        ROUTER_DIR / "dashboard_ui.py",
+        ROUTER_DIR / "plan_mode_guard.py",
         ROUTER_DIR / "test_orchestrator_router.py",
         SCRIPTS_DIR / "install-codex.sh",
         SCRIPTS_DIR / "orchestrator-ctl.sh",
@@ -198,14 +200,36 @@ def check_router_files(errors: list[str]) -> None:
             required = {
                 "host": "127.0.0.1", "virtual_model_slug": "orchestrator",
                 "virtual_model_display_name": "Orchestrator (编排器)",
-                "planner_model": "gpt-6.3-astra", "executor_model": "gpt-6.2-sol",
-                "executor_reasoning_effort": "low",
             }
             for key, expected in required.items():
                 if cfg.get(key) != expected:
                     errors.append(f"router_config.json: expected {key}={expected!r}")
-            for key in ("max_plan_read_turns", "review_interval", "error_escalation_threshold", "port"):
+            pairs = cfg.get("model_pairs", {})
+            for key in ("planner_model", "executor_model"):
+                val = cfg.get(key)
+                if not isinstance(val, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", val) or val == cfg.get("virtual_model_slug") or val in pairs:
+                    errors.append(f"router_config.json: invalid {key}")
+            if cfg.get("planner_effort_mode", "follow_client") not in ("follow_client", *VALID_EFFORTS):
+                errors.append("router_config.json: invalid planner_effort_mode")
+            if cfg.get("executor_reasoning_effort") not in VALID_EFFORTS:
+                errors.append("router_config.json: invalid executor_reasoning_effort")
+            if cfg.get("cache_mode", "strict_prefix") not in ("strict_prefix", "gate_tools"):
+                errors.append("router_config.json: invalid cache_mode")
+            if not isinstance(pairs, dict) or any(
+                not re.fullmatch(r"orchestrator-[a-z0-9-]+", slug)
+                or not isinstance(pair, list) or len(pair) != 2
+                or any(not isinstance(model, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model)
+                       or model == cfg.get("virtual_model_slug") or model in pairs for model in pair)
+                for slug, pair in pairs.items()
+            ):
+                errors.append("router_config.json: invalid model_pairs")
+            if not isinstance(cfg.get("audio_model"), str) or not cfg["audio_model"].strip():
+                errors.append("router_config.json: missing audio_model")
+            for key in ("error_escalation_threshold", "port"):
                 if type(cfg.get(key)) is not int or cfg[key] <= 0:
+                    errors.append(f"router_config.json: invalid {key}")
+            for key in ("max_plan_read_turns", "review_interval"):
+                if type(cfg.get(key)) is not int or cfg[key] < 0:
                     errors.append(f"router_config.json: invalid {key}")
             if type(cfg.get("port")) is int and cfg["port"] > 65535:
                 errors.append("router_config.json: invalid port")
@@ -215,6 +239,33 @@ def check_router_files(errors: list[str]) -> None:
                     errors.append(f"router_config.json: expected non-empty {key}")
             if cfg.get("planner_default_reasoning_effort") not in VALID_EFFORTS:
                 errors.append("router_config.json: invalid planner_default_reasoning_effort")
+            pm = cfg.get("picker_menu")
+            if pm is not None:
+                if not isinstance(pm, dict):
+                    errors.append("router_config.json: picker_menu must be an object")
+                else:
+                    for bk in (
+                        "enabled",
+                        "include_planner_switches",
+                        "include_executor_switches",
+                        "include_single_side_switches",
+                        "include_pair_matrix",
+                        "persist_single_side_selection",
+                    ):
+                        if bk in pm and type(pm[bk]) is not bool:
+                            errors.append(f"router_config.json: picker_menu.{bk} must be boolean")
+                    if pm.get("group_mode", "experiments") not in ("experiments", "main"):
+                        errors.append("router_config.json: invalid picker_menu.group_mode")
+                    for lk in ("planner_candidates", "executor_candidates"):
+                        cands = pm.get(lk, [])
+                        if not isinstance(cands, list) or any(
+                            not isinstance(item, str)
+                            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", item)
+                            or item == cfg.get("virtual_model_slug")
+                            or item in pairs
+                            for item in cands
+                        ):
+                            errors.append(f"router_config.json: invalid picker_menu.{lk}")
             if isinstance(cfg.get("upstream_base_url"), str):
                 url = urlsplit(cfg["upstream_base_url"])
                 if url.scheme not in ("http", "https") or not url.hostname:
@@ -222,7 +273,7 @@ def check_router_files(errors: list[str]) -> None:
         except ValueError as exc:
             errors.append(f"Invalid JSON in router_config.json: {exc}")
 
-    for py_name in ("orchestrator_router.py", "test_orchestrator_router.py"):
+    for py_name in ("orchestrator_router.py", "dashboard_ui.py", "plan_mode_guard.py", "test_orchestrator_router.py"):
         py_file = ROUTER_DIR / py_name
         if not py_file.is_file():
             continue
@@ -232,14 +283,14 @@ def check_router_files(errors: list[str]) -> None:
             errors.append(f"Compilation failed for {py_name}: {exc}")
 
 
-def check_v2_contract(errors: list[str]) -> None:
+def check_v4_contract(errors: list[str]) -> None:
     for path in (SKILL_DIR / "SKILL.md", SKILL_DIR / "references/plan-contract.md",
                  CODEX_DIR / "AGENTS.orchestrator.snippet.md", ROOT / "README.md"):
         if not path.is_file():
             continue
         content = path.read_text(encoding="utf-8")
-        for term in ("Orchestrator (编排器)", "[EXIT_PLAN_MODE]", "[PLAN_REVIEW]",
-                     "Re-plan if:", "executor", "researcher", "verifier", "只读"):
+        for term in ("Orchestrator (编排器)", "exit_plan_mode", "request_plan_review",
+                     "configure_orchestrator", "Re-plan if:", "executor", "researcher", "verifier", "只读"):
             if term not in content:
                 errors.append(f"{path.name}: missing {term}")
     for name in ("orchestrator-ctl.sh", "install-codex.sh"):
@@ -262,10 +313,32 @@ def check_v2_contract(errors: list[str]) -> None:
         except SyntaxError:
             return  # check_router_files reports syntax errors separately
         cases = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-        for name in ("test_protocol_only_recent_assistant_lines", "test_retry_is_one_transition",
-                     "test_failed_requests_never_commit", "test_audio_locks_planner",
-                     "test_compact_and_cold_start_cleanup", "test_sse_tail_json_and_gzip_ownership",
-                     "test_models_cache_and_auth", "test_enable_disable_without_provider"):
+        for name in (
+            "test_model_pair_catalog_and_routes",
+            "test_mcp_streamable_http_protocol",
+            "test_mcp_exit_plan_mode_and_request_plan_review_lifecycle",
+            "test_prefix_cache_stability_across_phases_and_models",
+            "test_400_retry_tombstones_prevent_cache_oscillation",
+            "test_compaction_reattaches_active_plan",
+            "test_cache_usage_telemetry_and_stats_api",
+            "test_free_model_selection_api_and_mcp_configure",
+            "test_plan_mode_unlimited_reads_and_no_handoff_on_write",
+            "test_phase_tool_gating_code_mode_and_flat_tools",
+            "test_user_interrupts_execution_triggers_plan_review",
+            "test_effort_clamping_and_ultra_logging",
+            "test_state_persistence_across_router_restart",
+            "test_single_line_sse_commit_before_blank_line",
+            "test_plan_mode_guard_hook",
+            "test_protocol_only_recent_assistant_lines",
+            "test_retry_is_one_transition",
+            "test_failed_requests_never_commit",
+            "test_audio_locks_planner",
+            "test_compact_and_cold_start_cleanup",
+            "test_sse_tail_json_and_gzip_ownership",
+            "test_models_cache_and_auth",
+            "test_enable_disable_without_provider",
+            "test_codex_picker_menu_switches_and_matrix",
+        ):
             if name not in cases:
                 errors.append(f"Missing regression: {name}")
 
@@ -277,7 +350,7 @@ def main() -> int:
     check_toml_configs(errors)
     check_shell_scripts(errors)
     check_router_files(errors)
-    check_v2_contract(errors)
+    check_v4_contract(errors)
 
     agents_snippet = CODEX_DIR / "AGENTS.orchestrator.snippet.md"
     if agents_snippet.is_file():
@@ -301,7 +374,7 @@ def main() -> int:
     print("  - agents/openai.yaml keys present")
     print("  - Codex agent TOMLs and config.snippet.toml parsed and verified")
     print("  - Shell syntax and embedded Python compiled")
-    print("  - v2 routing defaults, protocol documentation and regression coverage checked")
+    print("  - v4 prefix-cache, free model selection, MCP/hook contract and regression coverage checked")
     return 0
 
 

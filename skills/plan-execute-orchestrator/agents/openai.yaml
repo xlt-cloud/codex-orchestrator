@@ -2,4 +2,4 @@ interface:
   display_name: "Plan-Execute Orchestrator (编排器)"
   short_description: "复刻 Antigravity 双阶段规划-执行闭环与多智能体并行编排，适配 Codex 与 ChatGPT Skills。"
   brand_color: "#2563EB"
-  default_prompt: "请按 plan-execute-orchestrator v2 处理。按任务深度规划，本地路由串行工作在当前线程交接，普通模型按需委派子智能体，最后核验实际结果。"
+  default_prompt: "请按 plan-execute-orchestrator v4 处理。按任务深度规划，本地路由串行工作在当前线程交接，普通模型按需委派子智能体，最后核验实际结果。"

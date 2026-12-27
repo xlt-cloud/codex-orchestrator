@@ -71,6 +71,32 @@ class ControllerRegressions(unittest.TestCase):
         result = self.ctl("enable", expected=1)
         self.assertIn("restart", result.stderr)
 
+    def test_disable_restores_original_model_after_selecting_pair(self):
+        settings_path = Path(self.argv[1]).parents[1] / "router/router_config.json"
+        settings = json.loads(settings_path.read_text())
+        alias = "orchestrator-test-sol-astra"
+        pair = [settings["executor_model"], settings["planner_model"]]
+        settings["model_pairs"] = {alias: pair}
+        settings_path.write_text(json.dumps(settings))
+        original = 'model = "start"\nSKY_AUDIO_MODEL_ALLOWLIST = ["other"]\n'
+        self.path.write_text(original)
+        self.ctl("enable")
+        catalog = json.loads((self.home / "orchestrator_catalog.json").read_text())
+        self.assertIn(alias, {model["slug"] for model in catalog["models"]})
+        active = self.path.read_text().replace('model = "start"', f'model = "{alias}"')
+        self.path.write_text(active)
+        self.ctl("enable")
+        self.assertEqual(tomllib.loads(self.path.read_text())["SKY_AUDIO_MODEL_ALLOWLIST"],
+                         ["other", settings["virtual_model_slug"]])
+
+        settings["model_pairs"][alias] = pair[::-1]
+        settings_path.write_text(json.dumps(settings))
+        stale = self.ctl("enable", expected=1)
+        self.assertIn("restart", stale.stderr)
+        self.ctl("restart")
+        self.ctl("disable")
+        self.assertEqual(tomllib.loads(self.path.read_text()), tomllib.loads(original))
+
     def test_startup_timeout_cleans_up_pid_and_enable_files(self):
         script = Path(self.argv[1])
         script.write_text(script.read_text().replace('"${attempts}" -lt 25', '"${attempts}" -lt 3'))
@@ -131,3 +157,34 @@ class ControllerRegressions(unittest.TestCase):
         self.path.write_text(original)
         self.ctl("disable")
         self.assertEqual(self.path.read_text(), original)
+
+    def test_enable_disable_preserves_existing_user_hooks(self):
+        hooks_file = self.home / "hooks.json"
+        user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-hook"}]}
+        hooks_file.write_text(json.dumps({"hooks": {"PreToolUse": [user_hook], "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "true"}]}]}}))
+        self.ctl("enable")
+        merged = json.loads(hooks_file.read_text())
+        self.assertEqual(len(merged["hooks"]["PreToolUse"]), 2)
+        self.ctl("disable")
+        restored = json.loads(hooks_file.read_text())
+        self.assertEqual(restored["hooks"]["PreToolUse"], [user_hook])
+        self.assertIn("Stop", restored["hooks"])
+
+    def test_models_set_and_cache_stats_commands(self):
+        self.ctl("enable")
+        res_models = self.ctl("models")
+        self.assertIn("Available models:", res_models.stdout)
+        res_set = self.ctl("set", "--planner", "gpt-6.2-sol", "--planner-effort", "xhigh", "--executor", "gpt-6.2-sol", "--executor-effort", "low", "--review-interval", "12")
+        self.assertIn("Updated live: gpt-6.2-sol (xhigh) -> gpt-6.2-sol (low)", res_set.stdout)
+        res_stats = self.ctl("cache-stats")
+        self.assertIn("Prompt Cache Hit Rate:", res_stats.stdout)
+
+    def test_disable_restores_original_model_after_selecting_experiment_picker_entry(self):
+        original = 'model = "start"\n'
+        self.path.write_text(original)
+        self.ctl("enable")
+        exp_slug = "codex_experiment:orchestrator-pair--gpt-6.3-astra--gpt-6-luna"
+        self.path.write_text(self.path.read_text().replace('model = "start"', f'model = "{exp_slug}"'))
+        self.ctl("enable")
+        self.ctl("disable")
+        self.assertEqual(tomllib.loads(self.path.read_text()), tomllib.loads(original))

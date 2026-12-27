@@ -10,6 +10,13 @@ ROUTER_CONFIG="${REPO_ROOT}/router/router_config.json"
 CODEX_HOME="${HOME}/.codex"
 NO_LAUNCHD=0
 SUBCMD=""
+SET_PLANNER=""
+SET_PLANNER_EFFORT=""
+SET_EXECUTOR=""
+SET_EXECUTOR_EFFORT=""
+SET_REVIEW_INTERVAL=""
+SET_CACHE_MODE=""
+UI_NO_OPEN=0
 
 LABEL="com.local.codex-orchestrator-router"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
@@ -22,12 +29,25 @@ Usage:
 Commands:
   enable         Sync catalog, configure orchestrator_local, then start router
   disable        Restore previous provider and model, then stop local router
-  status         Show daemon health, recent routing decisions, and active Codex provider
+  status         Show daemon health, active models, cache hit rate, and recent decisions
+  models         List available models and current Planner -> Executor pairing
+  set            Hot-switch planner/executor models, efforts, review-interval, or cache-mode
+  cache-stats    Show real-time prompt cache hit rate telemetry
+  ui             Print and open the local Web Control Panel (http://127.0.0.1:<port>/)
   logs           Show the last 30 lines of the router log
   sync-catalog   Rebuild orchestrator_catalog.json from models_cache.json
   start          Start the local router daemon
   stop           Stop the local router daemon
   restart        Restart the local router daemon
+
+Set Options (for 'set'):
+  --planner <slug>           Set thinking/planning model
+  --planner-effort <effort>  Set planner effort ('follow_client' or low/medium/high/xhigh/max/ultra)
+  --executor <slug>          Set execution model
+  --executor-effort <effort> Set executor effort (low/medium/high/xhigh/max)
+  --review-interval <n>      Execution turns before scheduled PLAN_REVIEW (0 disables)
+  --cache-mode <mode>        'strict_prefix' (default) or 'gate_tools'
+  --no-open                  For 'ui': print URL without launching browser
 EOF
 }
 
@@ -43,11 +63,45 @@ while [ "$#" -gt 0 ]; do
       NO_LAUNCHD=1
       shift
       ;;
+    --no-open)
+      UI_NO_OPEN=1
+      shift
+      ;;
+    --planner)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --planner requires a value" >&2; exit 1; }
+      SET_PLANNER="$2"
+      shift 2
+      ;;
+    --planner-effort)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --planner-effort requires a value" >&2; exit 1; }
+      SET_PLANNER_EFFORT="$2"
+      shift 2
+      ;;
+    --executor)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --executor requires a value" >&2; exit 1; }
+      SET_EXECUTOR="$2"
+      shift 2
+      ;;
+    --executor-effort)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --executor-effort requires a value" >&2; exit 1; }
+      SET_EXECUTOR_EFFORT="$2"
+      shift 2
+      ;;
+    --review-interval)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --review-interval requires a value" >&2; exit 1; }
+      SET_REVIEW_INTERVAL="$2"
+      shift 2
+      ;;
+    --cache-mode)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "Error: --cache-mode requires a value" >&2; exit 1; }
+      SET_CACHE_MODE="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
       ;;
-    enable|disable|status|logs|sync-catalog|start|stop|restart)
+    enable|disable|status|logs|sync-catalog|start|stop|restart|models|set|cache-stats|ui)
       [ -z "${SUBCMD}" ] || { echo "Error: specify one command" >&2; exit 1; }
       SUBCMD="$1"
       shift
@@ -71,6 +125,8 @@ CODEX_HOME="$(cd "${CODEX_HOME}" && pwd)"
 CONFIG_TOML="${CODEX_HOME}/config.toml"
 MODELS_CACHE="${CODEX_HOME}/models_cache.json"
 CATALOG_JSON="${CODEX_HOME}/orchestrator_catalog.json"
+HOOKS_JSON="${CODEX_HOME}/hooks.json"
+GUARD_SCRIPT="${REPO_ROOT}/router/plan_mode_guard.py"
 PID_FILE="${CODEX_HOME}/orchestrator-router.pid"
 ROUTER_LOG="${CODEX_HOME}/orchestrator-router.log"
 STDOUT_LOG="${CODEX_HOME}/orchestrator-router.stdout.log"
@@ -152,6 +208,11 @@ for _ in range(50 if action == "released" else 1):
             data = json.loads(r.read())
             expected = {"virtual_model": cfg["virtual_model_slug"], "planner_model": cfg["planner_model"],
                         "executor_model": cfg["executor_model"], "upstream": cfg["upstream_base_url"]}
+            if cfg.get("model_pairs") or (isinstance(data, dict) and "model_pairs" in data):
+                expected["model_pairs"] = {
+                    **cfg.get("model_pairs", {}),
+                    cfg["virtual_model_slug"]: [cfg["planner_model"], cfg["executor_model"]],
+                }
             sys.exit(0 if r.status == 200 and isinstance(data, dict) and data.get("status") == "ok"
                      and all(data.get(k) == v for k, v in expected.items()) else 1)
         except (OSError, ValueError, http.client.HTTPException):
@@ -332,10 +393,26 @@ catalog = str(home / "orchestrator_catalog.json")
 state = home / "orchestrator-router.prev-state.json"
 legacy = home / "orchestrator-router.prev-provider"
 local = "orchestrator_local"
+mcp_name = "orchestrator"
 slug = cfg["virtual_model_slug"]
+virtual_slugs = {slug, *cfg.get("model_pairs", {})}
+def is_virtual_slug(name):
+    return isinstance(name, str) and (
+        name in virtual_slugs
+        or name.startswith(("codex_experiment:orchestrator-", "orchestrator-think--", "orchestrator-exec--", "orchestrator-pair--"))
+    )
 provider = dict(name="Orchestrator Local Router (ChatGPT Plus)",
                 base_url=f"http://127.0.0.1:{cfg['port']}", wire_api="responses",
                 requires_openai_auth=True, supports_websockets=False)
+mcp_server = dict(
+    url=f"http://127.0.0.1:{cfg['port']}/mcp",
+    tools={
+        "exit_plan_mode": {"approval_mode": "approve"},
+        "request_plan_review": {"approval_mode": "approve"},
+        "get_orchestrator_status": {"approval_mode": "approve"},
+        "configure_orchestrator": {"approval_mode": "approve"},
+    },
+)
 
 def atomic(dest, text):
     with tempfile.NamedTemporaryFile(dir=home, delete=False, mode="w", encoding="utf-8") as f:
@@ -392,19 +469,24 @@ data = tomllib.loads(original)
 old = data.get("model_provider")
 old_model = data.get("model")
 block = data.get("model_providers", {}).get(local)
+mcp_block = data.get("mcp_servers", {}).get(mcp_name)
 if mode == "restart":
     if old == local and (not isinstance(block, dict) or block.get("base_url") != provider["base_url"]):
         raise SystemExit("Configured provider URL differs from the router endpoint; run disable, then enable")
+    if isinstance(mcp_block, dict) and mcp_block.get("url") != mcp_server["url"]:
+        raise SystemExit("Configured MCP server URL differs from the router endpoint; run disable, then enable")
     sys.exit(0)
 
 prev = json.loads(state.read_text()) if state.is_file() else {}
 if not prev and legacy.is_file():
     prev["model_provider"] = legacy.read_text().strip() or None
 remove_created_provider = False
+remove_created_mcp = False
 if mode == "enable":
     if old != local:
         prev = {"model_provider": old, "model_catalog_json": data.get("model_catalog_json")}
-    if old_model and old_model != slug and (old != local or not prev.get("model")):
+    if (isinstance(old_model, str) and old_model and not is_virtual_slug(old_model)
+            and (old != local or not prev.get("model"))):
         prev["model"] = old_model
     changes = {"model_provider": local, "model_catalog_json": catalog}
     if block is None:
@@ -412,14 +494,22 @@ if mode == "enable":
         prev["created_provider_config"] = provider
     elif any(block.get(k) != v for k, v in provider.items() if k != "name"):
         raise SystemExit("Existing orchestrator_local provider conflicts with router settings")
+    if mcp_block is None:
+        prev["created_mcp_server"] = True
+        prev["created_mcp_server_config"] = mcp_server
+    elif mcp_block.get("url") != mcp_server["url"]:
+        raise SystemExit("Existing mcp_servers.orchestrator conflicts with router MCP endpoint")
 else:
     changes = {}
     if old == local:
         changes["model_provider"] = prev.get("model_provider")
     if data.get("model_catalog_json") == catalog:
         changes["model_catalog_json"] = prev.get("model_catalog_json")
-    if old_model == slug:
-        changes["model"] = prev.get("model") or cfg["planner_model"]
+    if is_virtual_slug(old_model):
+        previous_model = prev.get("model")
+        if not isinstance(previous_model, str) or not previous_model or is_virtual_slug(previous_model):
+            previous_model = cfg["planner_model"]
+        changes["model"] = previous_model
     if prev.get("created_provider") is True and isinstance(block, dict):
         if "created_provider_config" in prev:
             remove_created_provider = block == prev["created_provider_config"]
@@ -430,6 +520,17 @@ else:
             match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", base_url) if isinstance(base_url, str) else None
             remove_created_provider = (
                 match is not None and int(match[1]) <= 65535 and block == {**provider, "base_url": base_url}
+            )
+    if (prev.get("created_mcp_server") is True or (prev.get("created_provider") is True and "created_mcp_server" not in prev)) and isinstance(mcp_block, dict):
+        if "created_mcp_server_config" in prev:
+            remove_created_mcp = mcp_block == prev["created_mcp_server_config"]
+        else:
+            mcp_url = mcp_block.get("url")
+            m_match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/mcp", mcp_url) if isinstance(mcp_url, str) else None
+            legacy_tools = {"exit_plan_mode": {"approval_mode": "approve"}, "request_plan_review": {"approval_mode": "approve"}}
+            remove_created_mcp = (
+                m_match is not None and int(m_match[1]) <= 65535
+                and (mcp_block == {**mcp_server, "url": mcp_url} or mcp_block == {"url": mcp_url, "tools": legacy_tools})
             )
 update_audio = mode == "enable" or bool(changes) or remove_created_provider
 
@@ -443,9 +544,22 @@ audio_key = "SKY_AUDIO_MODEL_ALLOWLIST"
 for start, end, header, obj in statements(original):
     if header:
         top = False
-        remove_block = remove_created_provider and obj == {"model_providers": {local: {}}}
+        is_local_prov = remove_created_provider and obj == {"model_providers": {local: {}}}
+        is_local_mcp = remove_created_mcp and (
+            obj == {"mcp_servers": {mcp_name: {}}}
+            or (
+                isinstance(obj.get("mcp_servers"), dict)
+                and isinstance(obj["mcp_servers"].get(mcp_name), dict)
+                and "tools" in obj["mcp_servers"][mcp_name]
+            )
+        )
+        remove_block = is_local_prov or is_local_mcp
         if remove_block:
-            edits.append((start, end, ""))
+            # Also trim one preceding blank separator line if this block was appended after a blank line.
+            if start > 0 and not lines[start - 1].strip() and (not edits or edits[-1][1] != start):
+                edits.append((start - 1, end, ""))
+            else:
+                edits.append((start, end, ""))
         continue
     if remove_block:
         edits.append((start, end, ""))
@@ -488,11 +602,20 @@ updated = "".join(lines)
 if mode == "enable" and block is None:
     updated += ("" if not updated or updated.endswith("\n") else "\n") + "[model_providers.orchestrator_local]\n"
     updated += "".join(f"{k} = {literal(v)}\n" for k, v in provider.items())
+if mode == "enable" and mcp_block is None:
+    updated += ("" if not updated or updated.endswith("\n") else "\n") + "[mcp_servers.orchestrator]\n"
+    updated += f"url = {literal(mcp_server['url'])}\n"
+    for tool_name, tool_cfg in mcp_server["tools"].items():
+        updated += f"\n[mcp_servers.orchestrator.tools.{tool_name}]\n"
+        for k, v in tool_cfg.items():
+            updated += f"{k} = {literal(v)}\n"
 parsed = tomllib.loads(updated)
 if any(parsed.get(k) != v for k, v in changes.items()):
     raise SystemExit("Invalid top-level router configuration")
 if mode == "enable" and parsed["model_providers"][local]["base_url"] != provider["base_url"]:
     raise SystemExit("Invalid router endpoint")
+if mode == "enable" and parsed["mcp_servers"][mcp_name]["url"] != mcp_server["url"]:
+    raise SystemExit("Invalid MCP server endpoint")
 if path.exists() and original != updated:
     backup = path.with_name(path.name + ".bak." + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     shutil.copy2(path, backup)
@@ -507,8 +630,102 @@ print(f"{mode}: {path}", file=sys.stderr)
 PY
 }
 
+cmd_hooks() {
+  "${PYTHON_BIN}" - "${SUBCMD}" "${CODEX_HOME}" "${HOOKS_JSON}" "${PYTHON_BIN}" "${GUARD_SCRIPT}" "${ROUTER_CONFIG}" <<'PY'
+import datetime, json, os, shlex, shutil, sys, tempfile
+from pathlib import Path
+
+mode, home, hooks_path, py_bin, guard_script, router_cfg = sys.argv[1:]
+home = Path(home)
+hooks_path = Path(hooks_path)
+state_path = home / "orchestrator-router.prev-state.json"
+
+for dest in (hooks_path, state_path):
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise SystemExit(f"Expected a regular file: {dest}")
+
+cmd = f"{shlex.quote(py_bin)} {shlex.quote(guard_script)} --config {shlex.quote(router_cfg)}"
+entry = {
+    "matcher": "apply_patch|exec_command|Bash|exec|shell|shell_command|write_file|edit_file|delete_file|create_file|replace_file|patch_file",
+    "hooks": [{"type": "command", "command": cmd}],
+}
+
+def is_our_entry(item):
+    if not isinstance(item, dict):
+        return False
+    for h in item.get("hooks", []):
+        if isinstance(h, dict) and "plan_mode_guard.py" in str(h.get("command", "")):
+            return True
+    return False
+
+def atomic(dest, text):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False, mode="w", encoding="utf-8") as f:
+        tmp = Path(f.name)
+        try:
+            f.write(text)
+            f.flush()
+            if dest.exists():
+                shutil.copymode(dest, tmp)
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+original = hooks_path.read_text(encoding="utf-8") if hooks_path.exists() else ""
+if original.strip():
+    try:
+        data = json.loads(original)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid JSON in {hooks_path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"Expected JSON object in {hooks_path}")
+else:
+    data = {}
+
+prev = json.loads(state_path.read_text()) if state_path.is_file() else {}
+if mode == "enable":
+    if not hooks_path.exists():
+        prev["created_hooks_file"] = True
+        atomic(state_path, json.dumps(prev) + "\n")
+    hooks_tbl = data.setdefault("hooks", {})
+    if not isinstance(hooks_tbl, dict):
+        raise SystemExit(f"Expected 'hooks' object in {hooks_path}")
+    pre_list = hooks_tbl.setdefault("PreToolUse", [])
+    if not isinstance(pre_list, list):
+        raise SystemExit(f"Expected 'PreToolUse' list in {hooks_path}")
+    cleaned = [item for item in pre_list if not is_our_entry(item)]
+    cleaned.append(entry)
+    hooks_tbl["PreToolUse"] = cleaned
+    updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if updated != original:
+        if hooks_path.exists():
+            backup = hooks_path.with_name(hooks_path.name + ".bak." + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+            shutil.copy2(hooks_path, backup)
+        atomic(hooks_path, updated)
+else:
+    if not hooks_path.exists():
+        sys.exit(0)
+    hooks_tbl = data.get("hooks")
+    if isinstance(hooks_tbl, dict) and isinstance(hooks_tbl.get("PreToolUse"), list):
+        hooks_tbl["PreToolUse"] = [item for item in hooks_tbl["PreToolUse"] if not is_our_entry(item)]
+        if not hooks_tbl["PreToolUse"]:
+            hooks_tbl.pop("PreToolUse", None)
+        if not hooks_tbl:
+            data.pop("hooks", None)
+    if not data and prev.get("created_hooks_file") is True:
+        hooks_path.unlink(missing_ok=True)
+    elif not data and not original.strip():
+        hooks_path.unlink(missing_ok=True)
+    else:
+        updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        if updated != original:
+            backup = hooks_path.with_name(hooks_path.name + ".bak." + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+            shutil.copy2(hooks_path, backup)
+            atomic(hooks_path, updated)
+PY
+}
+
 enable_snapshot() {
-  "${PYTHON_BIN}" - "$1" "$2" "${CONFIG_TOML}" "${CATALOG_JSON}" \
+  "${PYTHON_BIN}" - "$1" "$2" "${CONFIG_TOML}" "${CATALOG_JSON}" "${HOOKS_JSON}" \
     "${CODEX_HOME}/orchestrator-router.prev-state.json" <<'PY'
 import datetime, os, shutil, sys, tempfile
 from pathlib import Path
@@ -552,7 +769,7 @@ cmd_enable() {
     rm -rf "${snapshot}"
     return 1
   fi
-  if (cmd_sync_catalog && cmd_config && cmd_start); then
+  if (cmd_sync_catalog && cmd_config && cmd_hooks && cmd_start); then
     rm -rf "${snapshot}"
     return 0
   fi
@@ -565,36 +782,200 @@ cmd_enable() {
 }
 
 cmd_disable() {
+  cmd_hooks
   cmd_config
   cmd_stop
 }
 
 cmd_status() {
-  "${PYTHON_BIN}" - "${CONFIG_TOML}" "${HEALTH_URL}" "${STATUS_URL}" <<'PY'
+  "${PYTHON_BIN}" - "${CONFIG_TOML}" "${HOOKS_JSON}" "${HEALTH_URL}" "${STATUS_URL}" <<'PY'
 import json, sys, tomllib, urllib.request
 from pathlib import Path
 
-cfg_path = Path(sys.argv[1])
-health_url, status_url = sys.argv[2], sys.argv[3]
+cfg_path, hooks_path = Path(sys.argv[1]), Path(sys.argv[2])
+health_url, status_url = sys.argv[3], sys.argv[4]
+mcp_url = health_url.rsplit("/", 1)[0] + "/mcp"
 
 if cfg_path.is_file():
     cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    print(f"config.toml -> model={cfg.get('model')!r}, model_provider={cfg.get('model_provider')!r}, model_catalog_json={cfg.get('model_catalog_json')!r}")
+    mcp_cfg = cfg.get("mcp_servers", {}).get("orchestrator")
+    print(f"config.toml -> model={cfg.get('model')!r}, model_provider={cfg.get('model_provider')!r}, mcp_orchestrator={bool(mcp_cfg)}")
 else:
     print(f"config.toml not found at {cfg_path}")
+
+if hooks_path.is_file():
+    try:
+        hdata = json.loads(hooks_path.read_text(encoding="utf-8"))
+        pre = hdata.get("hooks", {}).get("PreToolUse", [])
+        guard_active = any("plan_mode_guard.py" in str(h.get("command", ""))
+                           for item in pre if isinstance(item, dict) for h in item.get("hooks", []) if isinstance(h, dict))
+        print(f"hooks.json -> PreToolUse guard={'active' if guard_active else 'inactive'}")
+    except Exception:
+        print("hooks.json -> invalid JSON")
+else:
+    print("hooks.json -> absent")
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     with opener.open(health_url, timeout=2) as r:
         print("health:", json.loads(r.read().decode("utf-8")))
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with opener.open(req, timeout=2) as r:
+        mcp_res = json.loads(r.read().decode("utf-8"))
+        tools = [t.get("name") for t in mcp_res.get("result", {}).get("tools", [])]
+        print("mcp tools:", tools)
     with opener.open(status_url, timeout=2) as r:
         st = json.loads(r.read().decode("utf-8"))
+        cs = st.get("cache_summary", {})
+        print(f"web ui: http://127.0.0.1:{health_url.split(':')[2].split('/')[0]}/")
+        print(f"active pair: {st.get('planner_model')} ({st.get('planner_effort_mode')}) -> {st.get('executor_model')} ({st.get('executor_reasoning_effort')}) | cache_mode={st.get('cache_mode')}")
+        print(f"cache hit rate: {cs.get('overall_hit_pct')}% ({cs.get('total_cached_tokens', 0)}/{cs.get('total_input_tokens', 0)} tokens across {cs.get('total_turns_with_usage', 0)} turns)")
         print(f"active_sessions: {st.get('active_sessions')}, recent_decisions: {len(st.get('recent_decisions', []))}")
         for ev in st.get("recent_decisions", [])[-10:]:
             print(" ", ev)
-except Exception as exc:
+except Exception:
     raise SystemExit(f"router unreachable at {health_url}")
 PY
+}
+
+cmd_models() {
+  "${PYTHON_BIN}" - "${ROUTER_CONFIG}" "${MODELS_CACHE}" "http://${ROUTER_HOST}:${ROUTER_PORT}/api/config" <<'PY'
+import json, sys, urllib.request
+from pathlib import Path
+
+cfg_path, cache_path, api_url = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+data = None
+try:
+    with opener.open(api_url, timeout=2) as r:
+        data = json.loads(r.read().decode("utf-8"))
+except Exception:
+    pass
+
+if data is None:
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    models = []
+    if cache_path.is_file():
+        raw = json.loads(cache_path.read_text(encoding="utf-8")).get("models", [])
+        for m in raw:
+            if isinstance(m, dict) and m.get("visibility") != "hide" and m.get("supported_in_api") is not False:
+                effs = [x.get("effort") for x in m.get("supported_reasoning_levels", []) if isinstance(x, dict)]
+                models.append({"slug": m["slug"], "display_name": m.get("display_name", m["slug"]), "supported_efforts": effs})
+    data = {**cfg, "available_models": models}
+
+print(f"Current: {data.get('planner_model')} ({data.get('planner_effort_mode', 'follow_client')}) -> {data.get('executor_model')} ({data.get('executor_reasoning_effort', 'medium')}) | cache_mode={data.get('cache_mode', 'strict_prefix')}")
+print("Available models:")
+for m in data.get("available_models", []):
+    print(f"  {m.get('slug'):20s} | {str(m.get('display_name')):18s} | efforts={m.get('supported_efforts')}")
+PY
+}
+
+cmd_set() {
+  "${PYTHON_BIN}" - "${ROUTER_CONFIG}" "http://${ROUTER_HOST}:${ROUTER_PORT}/api/config" \
+    "${SET_PLANNER}" "${SET_PLANNER_EFFORT}" "${SET_EXECUTOR}" "${SET_EXECUTOR_EFFORT}" \
+    "${SET_REVIEW_INTERVAL}" "${SET_CACHE_MODE}" <<'PY'
+import json, os, sys, tempfile, urllib.error, urllib.request
+from pathlib import Path
+
+cfg_path, api_url = Path(sys.argv[1]), sys.argv[2]
+p_m, p_e, e_m, e_e, r_i, c_m = sys.argv[3:]
+updates = {}
+if p_m: updates["planner_model"] = p_m
+if p_e: updates["planner_effort_mode"] = p_e
+if e_m: updates["executor_model"] = e_m
+if e_e: updates["executor_reasoning_effort"] = e_e
+if r_i:
+    try:
+        updates["review_interval"] = int(r_i)
+    except ValueError:
+        raise SystemExit(f"Invalid --review-interval: {r_i}")
+if c_m: updates["cache_mode"] = c_m
+if not updates:
+    raise SystemExit("Error: specify at least one option (--planner, --planner-effort, --executor, --executor-effort, --review-interval, --cache-mode)")
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    req = urllib.request.Request(
+        api_url,
+        data=json.dumps(updates).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with opener.open(req, timeout=3) as r:
+        res = json.loads(r.read().decode("utf-8"))
+        print(f"Updated live: {res['planner_model']} ({res['planner_effort_mode']}) -> {res['executor_model']} ({res['executor_reasoning_effort']}) | cache_mode={res['cache_mode']} | review_interval={res['review_interval']}")
+        sys.exit(0)
+except urllib.error.HTTPError as exc:
+    raise SystemExit(f"Error: {exc.read().decode('utf-8', errors='replace')}")
+except Exception:
+    pass
+
+# Offline fallback: validate & persist to router_config.json directly
+import re as _re
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+valid_efforts = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+slug_re = _re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+virtual_slug = cfg.get("virtual_model_slug", "orchestrator")
+pairs = cfg.get("model_pairs", {}) if isinstance(cfg.get("model_pairs"), dict) else {}
+for m_key in ("planner_model", "executor_model"):
+    if m_key in updates:
+        mv = updates[m_key]
+        if not isinstance(mv, str) or not slug_re.fullmatch(mv) or mv == virtual_slug or mv in pairs or mv.startswith(("orchestrator-", "codex_experiment:")):
+            raise SystemExit(f"Invalid --{m_key.replace('_', '-')}: {mv!r}")
+if "planner_effort_mode" in updates and updates["planner_effort_mode"] not in ("follow_client", *valid_efforts):
+    raise SystemExit(f"Invalid --planner-effort: {updates['planner_effort_mode']!r}")
+if "executor_reasoning_effort" in updates and updates["executor_reasoning_effort"] not in valid_efforts:
+    raise SystemExit(f"Invalid --executor-effort: {updates['executor_reasoning_effort']!r}")
+if "review_interval" in updates and (type(updates["review_interval"]) is not int or updates["review_interval"] < 0):
+    raise SystemExit(f"Invalid --review-interval: {updates['review_interval']!r}")
+if "cache_mode" in updates and updates["cache_mode"] not in ("strict_prefix", "gate_tools"):
+    raise SystemExit(f"Invalid --cache-mode: {updates['cache_mode']}")
+cfg.update(updates)
+fd, tmp = tempfile.mkstemp(prefix=f".{cfg_path.name}.", dir=cfg_path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+        fh.flush()
+    os.replace(tmp, cfg_path)
+finally:
+    Path(tmp).unlink(missing_ok=True)
+print(f"Updated offline config: {cfg['planner_model']} ({cfg.get('planner_effort_mode', 'follow_client')}) -> {cfg['executor_model']} ({cfg['executor_reasoning_effort']})")
+PY
+}
+
+cmd_cache_stats() {
+  "${PYTHON_BIN}" - "http://${ROUTER_HOST}:${ROUTER_PORT}/api/cache-stats" <<'PY'
+import json, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(sys.argv[1], timeout=2) as r:
+        st = json.loads(r.read().decode("utf-8"))
+except Exception:
+    raise SystemExit(f"router unreachable at {sys.argv[1]}")
+print(f"Prompt Cache Hit Rate: {st.get('overall_hit_pct')}% ({st.get('total_cached_tokens', 0)}/{st.get('total_input_tokens', 0)} tokens, {st.get('total_turns_with_usage', 0)} turns)")
+if st.get("by_model"):
+    print("By model:")
+    for m, s in st["by_model"].items():
+        print(f"  {m:20s} -> {s.get('hit_pct')}% ({s.get('cached_tokens')}/{s.get('input_tokens')}, {s.get('turns')} turns)")
+if st.get("by_phase"):
+    print("By phase:")
+    for p, s in st["by_phase"].items():
+        print(f"  {p:12s} -> {s.get('hit_pct')}% ({s.get('cached_tokens')}/{s.get('input_tokens')}, {s.get('turns')} turns)")
+PY
+}
+
+cmd_ui() {
+  local url="http://${ROUTER_HOST}:${ROUTER_PORT}/"
+  echo "Orchestrator Web Control Panel: ${url}"
+  if [ "${UI_NO_OPEN}" -eq 0 ] && command -v open >/dev/null 2>&1; then
+    open "${url}" >/dev/null 2>&1 || true
+  fi
 }
 
 cmd_logs() {
@@ -613,5 +994,9 @@ case "${SUBCMD}" in
   enable) cmd_enable ;;
   disable) cmd_disable ;;
   status) cmd_status ;;
+  models) cmd_models ;;
+  set) cmd_set ;;
+  cache-stats) cmd_cache_stats ;;
+  ui) cmd_ui ;;
   logs) cmd_logs ;;
 esac

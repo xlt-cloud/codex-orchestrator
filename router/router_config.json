@@ -5,14 +5,39 @@
   "upstream_proxy": "auto",
   "virtual_model_slug": "orchestrator",
   "virtual_model_display_name": "Orchestrator (编排器)",
-  "virtual_model_description": "双模型编排器：规划与复审使用 GPT-6.3-Astra，常规执行自动切换 GPT-6.2-Sol (Low)，异常或检查点自动回退复审。",
+  "virtual_model_description": "双阶段编排器（Antigravity 同款）：自由组合思考/执行模型与推理强度，前缀零改写保缓存，exit_plan_mode/request_plan_review 原生工具交接。",
   "planner_model": "gpt-6.3-astra",
+  "planner_effort_mode": "follow_client",
   "planner_default_reasoning_effort": "high",
-  "executor_model": "gpt-6.2-sol",
-  "executor_reasoning_effort": "low",
-  "max_plan_read_turns": 4,
-  "review_interval": 6,
+  "executor_model": "gpt-6.1-terra",
+  "executor_reasoning_effort": "medium",
+  "audio_model": "gpt-6.3-astra",
+  "cache_mode": "strict_prefix",
+  "model_pairs": {},
+  "max_plan_read_turns": 0,
+  "review_interval": 20,
   "error_escalation_threshold": 2,
+  "picker_menu": {
+    "enabled": true,
+    "group_mode": "experiments",
+    "include_planner_switches": true,
+    "include_executor_switches": false,
+    "include_pair_matrix": false,
+    "persist_single_side_selection": true,
+    "planner_candidates": [
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
+      "gpt-6-luna"
+    ],
+    "executor_candidates": [
+      "gpt-6.1-terra",
+      "gpt-6.2-sol",
+      "gpt-6-luna"
+    ]
+  },
   "catalog_fallback_path": "~/.codex/orchestrator_catalog.json",
+  "state_file": "~/.codex/orchestrator-state.json",
   "log_file": "~/.codex/orchestrator-router.log"
 }
